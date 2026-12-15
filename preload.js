@@ -10,6 +10,12 @@ contextBridge.exposeInMainWorld('electronAPI', {
     // Janelas minimizadas (o Chromium não lista) e restaurar uma pra compartilhar
     getMinimizedWindows: () => ipcRenderer.invoke('get-minimized-windows'),
     restoreMinimizedWindow: (hwnd) => ipcRenderer.invoke('restore-minimized-window', hwnd),
+    // Jogo aberto agora (pro "Transmitir jogo" igual ao Discord)
+    getDetectedGame: () => ipcRenderer.invoke('get-detected-game'),
+    onGameDetected: (callback) => ipcRenderer.on('game-detected', (event, game) => callback(game)),
+
+    // Prioridade na fila da placa de vídeo enquanto transmite (jogo a 100% de GPU)
+    setCapturePriority: (active) => ipcRenderer.invoke('set-capture-priority', active),
 
     // Configurações do app (aceleração de hardware / método de captura) e
     // diagnóstico pra tela preta

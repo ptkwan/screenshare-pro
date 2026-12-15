@@ -1,7 +1,8 @@
 const { app, BrowserWindow, desktopCapturer, ipcMain, Notification, session, screen } = require('electron');
 const path = require('path');
 const fs = require('fs');
-const { execFile } = require('child_process');
+const os = require('os');
+const { execFile, spawn } = require('child_process');
 const { autoUpdater } = require('electron-updater');
 const musicBot = require('./music-bot');
 
@@ -236,6 +237,7 @@ ipcMain.handle('get-diagnostics', async () => {
 
 app.whenReady().then(() => {
     setupDisplayMediaHandler();
+    startGameScanner();
     // Em modo dev (npm start) não tem o que atualizar -- abre direto
     if (!app.isPackaged) {
         createWindow();
@@ -244,6 +246,8 @@ app.whenReady().then(() => {
     createSplashWindow();
     startUpdateCheck();
 });
+
+app.on('will-quit', stopGameScanner);
 
 app.on('window-all-closed', () => {
     if (process.platform !== 'darwin') app.quit();
@@ -399,6 +403,149 @@ ipcMain.handle('restore-minimized-window', async (event, hwnd) => {
         if (source) return { id: source.id, name: source.name, thumbnail: source.thumbnail.toDataURL() };
     }
     return null;
+});
+
+// ==========================================
+// DETECÇÃO DE JOGO (igual ao "Não Compartilhando / Transmitir" do Discord)
+// O Discord compara os processos abertos com uma lista de executáveis de
+// jogos conhecidos. Aqui: uma lista curta dos mais comuns + qualquer .exe
+// que esteja numa pasta de jogos (Steam, Epic, Riot, Xbox...). Quando acha,
+// avisa o renderer com nome, ícone e a janela do jogo -- e o botão
+// "Transmitir" compartilha direto essa janela, com as configurações de jogo.
+// ==========================================
+const KNOWN_GAMES = {
+    'cs2': 'Counter-Strike 2',
+    'dota2': 'Dota 2',
+    'valorant-win64-shipping': 'VALORANT',
+    'league of legends': 'League of Legends',
+    'r5apex': 'Apex Legends',
+    'r5apex_dx12': 'Apex Legends',
+    'fortniteclient-win64-shipping': 'Fortnite',
+    'gta5': 'Grand Theft Auto V',
+    'gta5_enhanced': 'Grand Theft Auto V',
+    'rocketleague': 'Rocket League',
+    'overwatch': 'Overwatch 2',
+    'rainbowsix': 'Rainbow Six Siege',
+    'rainbowsix_vulkan': 'Rainbow Six Siege',
+    'tslgame': 'PUBG: BATTLEGROUNDS',
+    'cod': 'Call of Duty',
+    'project8': 'Deadlock',
+    'eldenring': 'ELDEN RING',
+    'marvel-win64-shipping': 'Marvel Rivals',
+    'robloxplayerbeta': 'Roblox',
+    'minecraft.windows': 'Minecraft',
+    'cyberpunk2077': 'Cyberpunk 2077',
+    'rdr2': 'Red Dead Redemption 2',
+};
+const GAME_FOLDERS = /\\(steamapps\\common|epic games|riot games|xboxgames|gog galaxy\\games|ubisoft game launcher\\games|ea games)\\/i;
+// Coisas que moram nessas pastas mas não são o jogo em si
+const NOT_A_GAME = /crash|helper|launcher|updater|setup|install|unins|overlay|anticheat|battleye|redist|prereq|wallpaper|riotclient|leagueclient|^steam(webhelper)?$/i;
+const GAME_SCAN_INTERVAL_SECONDS = 10;
+
+let gameScanner = null;
+let detectedGame = null; // { pid, hwnd, name, exe, icon }
+
+function pickGame(processes) {
+    for (const p of processes) {
+        if (!p || !p.name || !p.hwnd) continue;
+        const key = p.name.toLowerCase();
+        if (KNOWN_GAMES[key]) return { ...p, displayName: KNOWN_GAMES[key] };
+        // Minecraft Java roda dentro do javaw.exe -- só dá pra saber pelo título
+        if (key === 'javaw' && /^minecraft/i.test(p.title || '')) return { ...p, displayName: 'Minecraft' };
+    }
+    for (const p of processes) {
+        if (!p || !p.name || !p.hwnd || !p.path) continue;
+        if (GAME_FOLDERS.test(p.path) && !NOT_A_GAME.test(p.name)) {
+            return { ...p, displayName: (p.title || '').trim() || p.name };
+        }
+    }
+    return null;
+}
+
+async function setDetectedGame(found) {
+    const same = (!found && !detectedGame) || (found && detectedGame && found.pid === detectedGame.pid && found.hwnd === detectedGame.hwnd);
+    if (same) return;
+    if (!found) {
+        detectedGame = null;
+    } else {
+        let icon = null;
+        try { if (found.path) icon = (await app.getFileIcon(found.path, { size: 'normal' })).toDataURL(); } catch (e) { /* sem ícone */ }
+        detectedGame = { pid: found.pid, hwnd: found.hwnd, name: found.displayName, exe: found.name, icon };
+    }
+    if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('game-detected', detectedGame);
+}
+
+function startGameScanner() {
+    if (process.platform !== 'win32' || gameScanner) return;
+    const scriptPath = app.isPackaged
+        ? path.join(process.resourcesPath, 'app.asar.unpacked', 'native', 'detect-games.ps1')
+        : path.join(__dirname, 'native', 'detect-games.ps1');
+    gameScanner = spawn('powershell.exe',
+        ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', scriptPath, '-IntervalSeconds', String(GAME_SCAN_INTERVAL_SECONDS)],
+        { windowsHide: true });
+    // Prioridade baixa: não pode disputar CPU com o jogo
+    try { os.setPriority(gameScanner.pid, os.constants.priority.PRIORITY_LOW); } catch (e) { /* ignora */ }
+    let buffer = '';
+    gameScanner.stdout.setEncoding('utf8');
+    gameScanner.stdout.on('data', (data) => {
+        buffer += data;
+        let newline;
+        while ((newline = buffer.indexOf('\n')) >= 0) {
+            const line = buffer.slice(0, newline).trim();
+            buffer = buffer.slice(newline + 1);
+            if (!line) continue;
+            try {
+                const parsed = JSON.parse(line);
+                setDetectedGame(pickGame(Array.isArray(parsed) ? parsed : [parsed]));
+            } catch (e) { /* linha quebrada -- a próxima vem em alguns segundos */ }
+        }
+    });
+    gameScanner.on('exit', () => { gameScanner = null; });
+}
+
+function stopGameScanner() {
+    if (gameScanner) { try { gameScanner.kill(); } catch (e) { /* ignora */ } gameScanner = null; }
+}
+
+ipcMain.handle('get-detected-game', () => detectedGame);
+
+// ==========================================
+// PRIORIDADE DE GPU DURANTE A TRANSMISSÃO (igual ao Discord)
+// Com o jogo usando ~100% da placa, a captura ficava no fim da fila e quase
+// não recebia quadro: Path of Exile 2 numa RX 6750 XT chegava a ~2 fps. O
+// Discord usa a mesma chamada do Windows (D3DKMTSetProcessSchedulingPriorityClass).
+// Com ela: ~30-40 fps capturando a janela, ~58 capturando a tela inteira.
+// 'Browser' é quem captura a tela, 'GPU' é quem processa/codifica o vídeo.
+// Só vale enquanto transmite; ao parar volta ao normal.
+// ==========================================
+const GPU_PRIORITY_NORMAL = 2;
+const GPU_PRIORITY_REALTIME = 5;
+let gpuPriorityQueue = Promise.resolve(); // em fila: parar e transmitir de novo logo em seguida não pode terminar fora de ordem
+
+function applyGpuPriority(priority) {
+    return new Promise((resolve) => {
+        const pids = app.getAppMetrics().filter(m => m.type === 'Browser' || m.type === 'GPU').map(m => m.pid);
+        const scriptPath = app.isPackaged
+            ? path.join(process.resourcesPath, 'app.asar.unpacked', 'native', 'gpu-priority.ps1')
+            : path.join(__dirname, 'native', 'gpu-priority.ps1');
+        execFile(
+            'powershell.exe',
+            ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', scriptPath, '-Pids', pids.join(','), '-Class', String(priority)],
+            { timeout: 8000, windowsHide: true },
+            (err, stdout) => {
+                if (err) { console.error('Falha ao ajustar a prioridade de GPU:', err); resolve(null); return; }
+                // A menor classe que ficou valendo entre os processos
+                const classes = stdout.trim().split(/\r?\n/).map(line => Number(line.split('=')[1]));
+                resolve(Math.min(...classes));
+            }
+        );
+    });
+}
+
+ipcMain.handle('set-capture-priority', (event, active) => {
+    if (process.platform !== 'win32') return null;
+    gpuPriorityQueue = gpuPriorityQueue.then(() => applyGpuPriority(active === true ? GPU_PRIORITY_REALTIME : GPU_PRIORITY_NORMAL));
+    return gpuPriorityQueue;
 });
 
 ipcMain.handle('resolve-window-pid', async (event, sourceId) => {

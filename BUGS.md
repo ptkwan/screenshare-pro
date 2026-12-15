@@ -6,6 +6,32 @@ sessão.
 
 ---
 
+## 2026-12-15
+
+### Transmissão travava com jogo pesado (Path of Exile 2)
+- **Sintoma**: quem assistia via a imagem travada (~2 fps) com o jogo rodando.
+- **Causa**: com o jogo usando ~98% da placa de vídeo, a captura não
+  conseguia vez na fila da GPU. Não era o codec: VP8 e H.264 travavam igual.
+- **Correção** (chamada que também existe no módulo de voz do Discord): durante
+  a transmissão o app sobe a própria prioridade de GPU
+  (`D3DKMTSetProcessSchedulingPriorityClass`, `native/gpu-priority.ps1`) e
+  volta ao normal ao parar. Não precisa de administrador.
+- **Validado** com o código real do app capturando o POE2 (RX 6750 XT, rede
+  bloqueada): janela 12 -> 28 fps, tela inteira 2 -> 51 fps. Varia com a cena;
+  nos testes isolados, janela ~2 -> 30-40 e tela inteira ~4 -> 58.
+- **Não validado**: com espectador de verdade pela internet, no app empacotado,
+  em placas NVIDIA/Intel, e quanto o FPS do jogo cai.
+- **Tentado e descartado**: H.264 pela placa (perde quadros) e a flag
+  `ZeroCopyDesktopCapture` do Chromium (não chega quadro na maioria dos testes).
+
+### Path of Exile 2 não era detectado como jogo
+- **Causa**: o filtro `NOT_A_GAME` descartava qualquer processo terminado em
+  "steam" (era pra ignorar só a própria Steam), e o jogo é `PathOfExileSteam`.
+- **Correção**: o filtro agora exige o nome inteiro (`^steam(webhelper)?$`).
+- **Como foi encontrado**: testando o app empacotado com o jogo aberto.
+
+---
+
 ## 2026-10-15
 
 ### Depois de qualquer reconexão a sala ficava "fantasma" (canais sumiam)

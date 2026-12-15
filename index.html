@@ -543,6 +543,15 @@
                     <div id="voice-channels-list" class="flex flex-col"></div>
                 </div>
             </div>
+            <!-- JOGO ABERTO (igual ao Discord: "Não Compartilhando" + Transmitir) -->
+            <div id="game-activity" class="hidden bg-[#232428] border-b border-zinc-800 px-3 py-2 items-center gap-2.5 flex-shrink-0">
+                <img id="game-activity-icon" class="w-8 h-8 rounded flex-shrink-0 object-contain" alt="">
+                <div class="flex-1 min-w-0 leading-tight">
+                    <div id="game-activity-name" class="text-sm font-semibold text-zinc-100 truncate"></div>
+                    <div id="game-activity-status" class="text-xs text-zinc-400 truncate">Não Compartilhando</div>
+                </div>
+                <button type="button" id="btn-stream-game" class="h-8 px-2.5 rounded-lg bg-[#248046] hover:bg-[#1a6334] text-white text-xs font-semibold flex items-center gap-1.5 flex-shrink-0" title="Transmitir jogo"><i class="ph-fill ph-broadcast text-base"></i><span>Transmitir</span></button>
+            </div>
             <!-- PAINEL "VOZ CONECTADA" (só aparece numa chamada) -->
             <div id="voice-status-bar" class="hidden bg-[#232428] border-b border-zinc-800 px-2 pt-2 pb-2 flex-col gap-2 flex-shrink-0">
                 <div class="flex items-center gap-1">
@@ -2841,11 +2850,15 @@
                     const params = sender.getParameters();
                     if (!params.encodings || params.encodings.length === 0) params.encodings = [{}];
 
+                    // Jogo: nunca passa de 1080p / 8 Mbps, mesmo se o Automático subir
+                    // pra Ultra -- menos trabalho pro encoder enquanto a pessoa joga
+                    const isGame = !!currentCapture?.game;
+                    const targetWidth = isGame ? Math.min(tier.width, GAME_CAPTURE_SIZE.width) : tier.width;
                     const captured = localStream ? localStream.getVideoTracks()[0]?.getSettings() : null;
-                    const capturedWidth = (captured && captured.width) || tier.width;
-                    const scale = Math.max(1, capturedWidth / tier.width);
+                    const capturedWidth = (captured && captured.width) || targetWidth;
+                    const scale = Math.max(1, capturedWidth / targetWidth);
 
-                    params.encodings[0].maxBitrate = tier.maxBitrate;
+                    params.encodings[0].maxBitrate = isGame ? Math.min(tier.maxBitrate, GAME_MAX_BITRATE) : tier.maxBitrate;
                     params.encodings[0].maxFramerate = tier.frameRate;
                     params.encodings[0].scaleResolutionDownBy = scale;
                     params.encodings[0].priority = 'high';
@@ -3013,6 +3026,11 @@
                 qualityModal.classList.remove('flex');
             });
 
+            // Codec: fica o VP8 padrão de propósito. Testado transmitindo CS2 numa
+            // RX 6750 XT: o H.264 pela placa (AMD via Media Foundation) levava
+            // ~17ms por quadro e caía pra ~30fps oscilando (travando); o VP8 na
+            // CPU levou 3-4ms por quadro e ficou estável. Medido de novo com Path of
+            // Exile 2 (já com a prioridade de GPU): H.264 ~26 fps, VP8 ~32 fps.
             function createSenderPeer(viewerId) {
                 if (senderPeers[viewerId]) {
                     senderPeers[viewerId].close();
@@ -3602,7 +3620,11 @@
             btnGoLive.addEventListener('click', () => {
                 if (!selectedSourceId) return;
                 closeScreenModal();
-                startScreenShare(selectedSourceId, selectedAudioMode);
+                // Escolheu a janela do jogo na lista: mesmas configurações do botão Transmitir
+                const game = detectedGame && hwndFromSourceId(selectedSourceId) === detectedGame.hwnd
+                    ? { name: detectedGame.name, hwnd: detectedGame.hwnd }
+                    : null;
+                startScreenShare(selectedSourceId, selectedAudioMode, game);
             });
             document.getElementById('btn-close-screen-modal').addEventListener('click', closeScreenModal);
             document.getElementById('btn-cancel-share').addEventListener('click', closeScreenModal);
@@ -3677,17 +3699,29 @@
             document.getElementById('setting-hw-accel').addEventListener('change', (e) => setAppSetting('hardwareAcceleration', e.target.checked));
             document.getElementById('btn-restart-app').addEventListener('click', () => window.electronAPI?.restartApp?.());
 
-            const CAPTURE_SIZE = { width: { ideal: 3840, max: 3840 }, height: { ideal: 2160, max: 2160 }, frameRate: { ideal: 60, max: 60 } };
+            const CAPTURE_SIZE = { width: 3840, height: 2160, frameRate: 60 };
+            // Transmitindo jogo: no máximo 1080p60 já na captura. Capturar em 4K pra
+            // depois reduzir no envio gastava CPU/GPU à toa e derrubava o FPS do jogo.
+            const GAME_CAPTURE_SIZE = { width: 1920, height: 1080, frameRate: 60 };
+            const GAME_MAX_BITRATE = 8000000;
             // 'legacy' = API antiga do Chromium (getUserMedia + chromeMediaSource);
             // 'modern' = getDisplayMedia, outro caminho de captura. Numa máquina em
             // que um sai preto, o outro costuma funcionar.
-            async function captureScreenStream(sourceId, method, withAudio) {
+            async function captureScreenStream(sourceId, method, withAudio, size = CAPTURE_SIZE) {
                 if (method === 'modern' && window.electronAPI?.prepareDisplayMedia) {
                     await window.electronAPI.prepareDisplayMedia(sourceId, withAudio);
-                    return navigator.mediaDevices.getDisplayMedia({ video: CAPTURE_SIZE, audio: withAudio });
+                    const video = {
+                        width: { ideal: size.width, max: size.width },
+                        height: { ideal: size.height, max: size.height },
+                        frameRate: { ideal: size.frameRate, max: size.frameRate },
+                    };
+                    return navigator.mediaDevices.getDisplayMedia({ video, audio: withAudio });
                 }
+                // A API antiga só entende o formato "mandatory" (maxWidth etc.).
+                // Janela menor que o limite continua no tamanho dela (não estica).
+                const legacySize = { maxWidth: size.width, maxHeight: size.height, maxFrameRate: size.frameRate };
                 return navigator.mediaDevices.getUserMedia({
-                    video: { mandatory: { chromeMediaSource: 'desktop', chromeMediaSourceId: sourceId, ...CAPTURE_SIZE } },
+                    video: { mandatory: { chromeMediaSource: 'desktop', chromeMediaSourceId: sourceId, ...legacySize } },
                     audio: withAudio ? { mandatory: { chromeMediaSource: 'desktop', chromeMediaSourceId: sourceId } } : false,
                 });
             }
@@ -3762,7 +3796,7 @@
                 const first = currentCapture.method;
                 const other = first === 'modern' ? 'legacy' : 'modern';
                 try {
-                    const alt = await captureScreenStream(currentCapture.sourceId, other, false);
+                    const alt = await captureScreenStream(currentCapture.sourceId, other, false, currentCapture.size);
                     const altTrack = alt.getVideoTracks()[0];
                     const altResult = await measureTrackBlack(altTrack, 4000);
                     if (!altResult.black && isSharing) {
@@ -3842,10 +3876,22 @@
                 showBlackScreenHelp('encode', diag);
             });
 
-            async function startScreenShare(sourceId, audioMode) {
+            // Sobe/desce a prioridade do app na placa de vídeo (ver main.js). Não
+            // espera terminar: leva ~1s e passa a valer com a captura já rodando.
+            function setCapturePriority(active) {
+                if (!window.electronAPI?.setCapturePriority) return;
+                window.electronAPI.setCapturePriority(active).then(level => {
+                    if (active && level !== 5) reportLog('warn', `Prioridade de GPU da captura ficou em ${level} (esperado 5) -- pode travar com o jogo pesado`);
+                }).catch(() => {});
+            }
+
+            // game = { name, hwnd } quando vem do botão "Transmitir" do jogo detectado
+            async function startScreenShare(sourceId, audioMode, game = null) {
+                const size = game ? GAME_CAPTURE_SIZE : CAPTURE_SIZE;
                 screenModal.classList.add('hidden');
                 screenModal.classList.remove('flex');
                 blackScreenHelpShown = false;
+                setCapturePriority(true);
                 try {
                     // Compartilhando uma JANELA específica com "Áudio do Sistema": tenta
                     // primeiro a captura nativa por processo (só o som desse app, sem
@@ -3866,7 +3912,7 @@
                     let method = appSettings.captureMethod === 'modern' ? 'modern' : 'legacy';
                     let capturedStream;
                     try {
-                        capturedStream = await captureScreenStream(sourceId, method, withChromeAudio);
+                        capturedStream = await captureScreenStream(sourceId, method, withChromeAudio, size);
                     } catch (err) {
                         console.error(err);
                         reportLog('warn', `Captura (${method}) falhou: ${err.name || err} -- tentando modo reduzido`);
@@ -3879,7 +3925,7 @@
                         });
                         showToast('Aviso', 'Captura em modo reduzido (fallback).', 'info');
                     }
-                    currentCapture = { sourceId, method };
+                    currentCapture = { sourceId, method, size, game };
 
                     const videoTrack = capturedStream.getVideoTracks()[0];
                     // 'motion' prioriza fluidez (FPS) sobre nitidez -- 'detail' fazia o
@@ -3896,18 +3942,22 @@
                         : usedNativeSystemAudio
                             ? ' + áudio do sistema (nativo)'
                             : (audioMode === 'system' ? ' + áudio do sistema' : ' (sem áudio)');
-                    onShareStarted(`Tela visível (${videoSettings.width}x${videoSettings.height})${audioLabel}`, audioMode);
+                    const what = game ? `Transmitindo ${game.name}` : 'Tela visível';
+                    onShareStarted(`${what} (${videoSettings.width}x${videoSettings.height})${audioLabel}`, audioMode);
+                    renderGameActivity();
                     checkCaptureNotBlack();
                 } catch (err) {
                     console.error(err);
                     reportLog('error', `Falha ao capturar tela: ${err.name || err}`);
                     showToast('Erro', 'Falha ao capturar tela. Tente novamente.', 'error');
                     stopNativeAppAudio();
+                    setCapturePriority(false);
                 }
             }
 
             function stopScreenShare() {
                 socket.emit('stop-sharing');
+                setCapturePriority(false);
                 if (localStream) {
                     localStream.getTracks().forEach(t => t.stop());
                     localStream = null;
@@ -3930,11 +3980,87 @@
                 volumeSlider.disabled = false;
 
                 isSharing = false;
+                currentCapture = null;
+                renderGameActivity();
                 updateQualityInfoUI();
                 removeSelfPreviewTile();
                 btnShare.classList.remove('active-state');
                 btnShare.innerHTML = '<i class="ph ph-screencast text-2xl"></i>';
                 showToast('Encerrado', 'Compartilhamento parado.');
+            }
+
+            // ==========================================
+            // TRANSMITIR JOGO (igual ao Discord): o main.js avisa quando tem um
+            // jogo aberto; aparece o cartão "Não Compartilhando" com o botão
+            // Transmitir, que compartilha direto a JANELA do jogo.
+            // Janela e não "Tela Cheia" de propósito: na captura da tela inteira o
+            // Chromium desenha uma seta de mouse padrão por cima quando o jogo
+            // esconde o cursor (era a setinha no meio da mira no CS2). Na captura
+            // da janela quem desenha o cursor é o próprio Windows, que respeita o
+            // cursor escondido do jogo.
+            // ==========================================
+            let detectedGame = null; // { pid, hwnd, name, exe, icon }
+            const gameActivityEl = document.getElementById('game-activity');
+            const btnStreamGame = document.getElementById('btn-stream-game');
+
+            function hwndFromSourceId(sourceId) {
+                const m = /^window:(\d+):/.exec(sourceId || '');
+                return m ? Number(m[1]) : null;
+            }
+
+            function isStreamingDetectedGame() {
+                return isSharing && !!detectedGame && currentCapture?.game?.hwnd === detectedGame.hwnd;
+            }
+
+            function renderGameActivity() {
+                if (!detectedGame) {
+                    gameActivityEl.classList.add('hidden');
+                    gameActivityEl.classList.remove('flex');
+                    return;
+                }
+                gameActivityEl.classList.remove('hidden');
+                gameActivityEl.classList.add('flex');
+                const icon = document.getElementById('game-activity-icon');
+                icon.classList.toggle('hidden', !detectedGame.icon);
+                if (detectedGame.icon) icon.src = detectedGame.icon;
+                document.getElementById('game-activity-name').textContent = detectedGame.name;
+                const streaming = isStreamingDetectedGame();
+                document.getElementById('game-activity-status').textContent = streaming ? 'Transmitindo' : 'Não Compartilhando';
+                btnStreamGame.querySelector('span').textContent = streaming ? 'Parar' : 'Transmitir';
+                btnStreamGame.title = streaming ? 'Parar a transmissão' : `Transmitir ${detectedGame.name}`;
+                btnStreamGame.classList.toggle('bg-[#248046]', !streaming);
+                btnStreamGame.classList.toggle('hover:bg-[#1a6334]', !streaming);
+                btnStreamGame.classList.toggle('bg-[#da373c]', streaming);
+                btnStreamGame.classList.toggle('hover:bg-[#a12828]', streaming);
+            }
+
+            async function streamDetectedGame() {
+                const game = detectedGame;
+                if (!game) return;
+                if (isStreamingDetectedGame()) return stopScreenShare();
+                if (!myVoiceChannel) {
+                    showToast('Atenção', 'Entre em um canal de voz antes de transmitir o jogo.', 'error');
+                    return;
+                }
+                if (!window.electronAPI?.getSources) return;
+                const sources = await window.electronAPI.getSources();
+                let source = sources.find(s => hwndFromSourceId(s.id) === game.hwnd);
+                // Jogo minimizado (Alt+Tab em tela cheia): o Chromium não lista
+                if (!source && window.electronAPI.restoreMinimizedWindow) {
+                    source = await window.electronAPI.restoreMinimizedWindow(game.hwnd).catch(() => null);
+                }
+                if (!source) {
+                    showToast('Transmitir jogo', 'Não achei a janela do jogo. Deixe o jogo aberto (sem minimizar) e tente de novo.', 'error');
+                    return;
+                }
+                if (isSharing) stopScreenShare(); // troca o que estava sendo compartilhado pelo jogo
+                startScreenShare(source.id, 'system', { name: game.name, hwnd: game.hwnd });
+            }
+            btnStreamGame.addEventListener('click', streamDetectedGame);
+
+            if (window.electronAPI?.onGameDetected) {
+                window.electronAPI.onGameDetected((game) => { detectedGame = game; renderGameActivity(); });
+                window.electronAPI.getDetectedGame().then((game) => { detectedGame = game; renderGameActivity(); }).catch(() => {});
             }
 
             // ==========================================
